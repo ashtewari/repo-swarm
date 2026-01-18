@@ -502,8 +502,8 @@ class InvestigateSingleRepoWorkflow:
             hub_result = await workflow.execute_activity(
                 save_to_arch_hub,
                 args=[arch_files_to_save],
-                start_to_close_timeout=timedelta(minutes=10),  # Allow 10 minutes for git operations
-                heartbeat_timeout=timedelta(minutes=15),
+                start_to_close_timeout=timedelta(minutes=15),  # Allow 15 minutes for git operations
+                heartbeat_timeout=timedelta(minutes=5),  # Heartbeat every 5 minutes
                 retry_policy=RetryPolicy(
                     maximum_attempts=3,
                     initial_interval=timedelta(seconds=30),
@@ -521,11 +521,24 @@ class InvestigateSingleRepoWorkflow:
             )
             
         except Exception as e:
-            logger.error(f"Failed to save {repo_name} to {Config.ARCH_HUB_REPO_NAME}: {str(e)}")
+            # Extract detailed error information from Temporal exceptions
+            error_details = str(e)
+            if hasattr(e, 'cause'):
+                error_details = f"{error_details} | Cause: {str(e.cause)}"
+            if hasattr(e, '__cause__') and e.__cause__:
+                error_details = f"{error_details} | Underlying: {str(e.__cause__)}"
+            
+            logger.error(f"Failed to save {repo_name} to {Config.ARCH_HUB_REPO_NAME}: {error_details}")
+            logger.error(f"Exception type: {type(e).__name__}")
+            
+            # Log full traceback for debugging
+            import traceback
+            logger.error(f"Traceback: {traceback.format_exc()}")
+            
             return SaveToHubResult(
                 status="failed",
-                message=f"Failed to save to {Config.ARCH_HUB_REPO_NAME}: {str(e)}",
-                error=str(e)
+                message=f"Failed to save to {Config.ARCH_HUB_REPO_NAME}: {error_details}",
+                error=error_details
             )
 
     async def _save_to_dynamo(self, investigation_result: InvestigationResult, repo_name: str, repo_url: str, 

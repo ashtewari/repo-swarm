@@ -86,8 +86,9 @@ async def check_if_repo_needs_investigation(
             activity.logger.info(f"📊 Retrieved commit info despite error: commit={latest_commit[:8]}, branch={branch_name}")
         except Exception as git_error:
             activity.logger.warning(f"Could not retrieve git info: {git_error}")
-            latest_commit = None
-            branch_name = None
+            # Use "unknown" as fallback instead of None to satisfy Pydantic validation
+            latest_commit = "unknown"
+            branch_name = "unknown"
         
         return CacheCheckOutput(
             needs_investigation=True,
@@ -168,8 +169,15 @@ def _get_latest_commit(repo_path: str) -> str:
         # Get the HEAD commit SHA
         return repo.head.commit.hexsha
     except Exception as e:
-        logger.error(f"Failed to get latest commit: {e}")
-        raise
+        error_msg = str(e)
+        logger.error(f"Failed to get latest commit: {error_msg}")
+        
+        # If it's a dubious ownership error, provide helpful context
+        if "dubious ownership" in error_msg.lower():
+            logger.warning(f"Git dubious ownership error detected. Repository at {repo_path} may need safe.directory configuration.")
+        
+        # Return "unknown" instead of raising to allow workflow to continue
+        return "unknown"
 
 
 def _get_current_branch(repo_path: str) -> str:
@@ -183,8 +191,15 @@ def _get_current_branch(repo_path: str) -> str:
             return f"detached-{repo.head.commit.hexsha[:8]}"
         return repo.active_branch.name
     except Exception as e:
-        logger.error(f"Failed to get current branch: {e}")
-        raise
+        error_msg = str(e)
+        logger.error(f"Failed to get current branch: {error_msg}")
+        
+        # If it's a dubious ownership error, provide helpful context
+        if "dubious ownership" in error_msg.lower():
+            logger.warning(f"Git dubious ownership error detected. Repository at {repo_path} may need safe.directory configuration.")
+        
+        # Return "unknown" instead of raising to allow workflow to continue
+        return "unknown"
 
 
 def _has_uncommitted_changes(repo_path: str) -> bool:

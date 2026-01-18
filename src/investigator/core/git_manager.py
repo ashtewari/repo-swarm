@@ -131,6 +131,29 @@ class GitRepositoryManager:
         """Check if a directory contains a valid Git repository."""
         return os.path.exists(repo_dir) and os.path.exists(os.path.join(repo_dir, '.git'))
     
+    def _configure_git_safe_directory(self, repo_path: str) -> None:
+        """
+        Configure git safe.directory for the repository to avoid dubious ownership errors.
+        
+        Args:
+            repo_path: Path to the repository
+        """
+        import subprocess
+        
+        try:
+            # Add repository to git's safe.directory list
+            subprocess.run(
+                ['git', 'config', '--global', '--add', 'safe.directory', repo_path],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=True
+            )
+            self.logger.info(f"Added {repo_path} to git safe.directory")
+        except Exception as e:
+            self.logger.warning(f"Failed to configure git safe.directory: {e}. Continuing anyway.")
+            # Don't raise - this is a non-critical operation
+    
     def _update_repository(self, repo_dir: str, auth_repo_location: str) -> str:
         """Update an existing repository with latest changes."""
         self.logger.info(f"Repository already exists at: {repo_dir}")
@@ -180,6 +203,10 @@ class GitRepositoryManager:
             
             git.Repo.clone_from(repo_location, target_dir)
             self.logger.info(f"Repository successfully cloned to: {target_dir}")
+            
+            # Configure git safe.directory to avoid dubious ownership errors
+            self._configure_git_safe_directory(target_dir)
+            
             return target_dir
             
         except Exception as e:
@@ -261,6 +288,10 @@ class GitRepositoryManager:
             )
             
             self.logger.info(f"Repository successfully shallow cloned to: {target_dir}")
+            
+            # Configure git safe.directory to avoid dubious ownership errors
+            self._configure_git_safe_directory(target_dir)
+            
             return target_dir
             
         except subprocess.CalledProcessError as e:
@@ -348,20 +379,74 @@ class GitRepositoryManager:
         except subprocess.TimeoutExpired:
             raise Exception("Minimal clone timed out after 10 minutes")
     
-    def push_with_authentication(self, repo_dir: str, branch: str = "main") -> dict:
+    def get_current_branch(self, repo_dir: str) -> str:
+        """
+        Get the current branch name from a git repository.
+        
+        Args:
+            repo_dir: Directory containing the git repository
+            
+        Returns:
+            Branch name, or "main" as fallback
+        """
+        try:
+            result = subprocess.run(
+                ["git", "branch", "--show-current"],
+                cwd=repo_dir,
+                capture_output=True,
+                text=True,
+                check=False
+            )
+            
+            if result.returncode == 0 and result.stdout.strip():
+                branch = result.stdout.strip()
+                self.logger.info(f"Detected current branch: {branch}")
+                return branch
+            
+            # Fallback: try symbolic-ref
+            result = subprocess.run(
+                ["git", "symbolic-ref", "--short", "HEAD"],
+                cwd=repo_dir,
+                capture_output=True,
+                text=True,
+                check=False
+            )
+            
+            if result.returncode == 0 and result.stdout.strip():
+                branch = result.stdout.strip()
+                self.logger.info(f"Detected current branch (via symbolic-ref): {branch}")
+                return branch
+                
+            # If we can't detect, default to main
+            self.logger.warning("Could not detect current branch, defaulting to 'main'")
+            return "main"
+            
+        except Exception as e:
+            self.logger.warning(f"Error detecting branch: {e}, defaulting to 'main'")
+            return "main"
+    
+    def push_with_authentication(self, repo_dir: str, branch: str = None) -> dict:
         """
         Push changes to remote repository with proper authentication.
         
         Args:
             repo_dir: Directory containing the git repository
-            branch: Branch to push to (default: main)
+            branch: Branch to push to (if None, auto-detects current branch)
             
         Returns:
             Dictionary with push result status and message
         """
         try:
+            # Auto-detect branch if not specified
+            if branch is None:
+                branch = self.get_current_branch(repo_dir)
+            
             # Ensure remote URL has authentication for push
             if self.github_token:
+                # Log token format for debugging (first few chars only)
+                token_prefix = self.github_token[:10] if len(self.github_token) >= 10 else self.github_token[:4]
+                self.logger.info(f"Using GitHub token starting with: {token_prefix}...")
+                
                 # Get current remote URL
                 result = subprocess.run(
                     ["git", "remote", "get-url", "origin"],
@@ -387,14 +472,40 @@ class GitRepositoryManager:
                                 cwd=repo_dir,
                                 check=True
                             )
+                            self.logger.info("Remote URL updated with authentication")
                     else:
-                        self.logger.info("Remote URL already has authentication or is not a GitHub HTTPS URL")
+                        has_auth = '@' in current_url
+                        is_github = 'github.com' in current_url
+                        self.logger.info(f"Remote URL check: has_auth={has_auth}, is_github={is_github}")
+                        if has_auth and is_github:
+                            self.logger.info("Remote URL already has authentication configured")
+                        else:
+                            self.logger.warning("Remote URL is not a GitHub HTTPS URL or authentication format unexpected")
             else:
                 self.logger.warning("No GitHub token available - push may fail for private repositories")
             
+            # Check if we need to set upstream (first push)
+            # Check if branch exists on remote
+            check_remote = subprocess.run(
+                ["git", "ls-remote", "--heads", "origin", branch],
+                cwd=repo_dir,
+                capture_output=True,
+                text=True,
+                check=False
+            )
+            
+            # If branch doesn't exist on remote, use --set-upstream
+            push_cmd = ["git", "push"]
+            if not check_remote.stdout.strip():
+                self.logger.info(f"Branch '{branch}' doesn't exist on remote, using --set-upstream")
+                push_cmd.extend(["--set-upstream", "origin", branch])
+            else:
+                push_cmd.extend(["origin", branch])
+            
             # Perform the push
+            self.logger.info(f"Pushing to branch: {branch}")
             push_result = subprocess.run(
-                ["git", "push", "origin", branch],
+                push_cmd,
                 cwd=repo_dir,
                 capture_output=True,
                 text=True
